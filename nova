@@ -1,0 +1,1624 @@
+"""
+Nova — Apple Music-style Offline Music Player for Android
+Built with Kivy + KivyMD
+"""
+import os, json, threading, random, hashlib, time
+from pathlib import Path
+
+from kivy.lang import Builder
+from kivy.clock import Clock
+from kivy.properties import (StringProperty, NumericProperty, ListProperty,
+                              BooleanProperty)
+from kivy.metrics import dp
+from kivy.utils import get_color_from_hex
+from kivy.core.audio import SoundLoader
+from kivy.core.window import Window
+from kivy.uix.widget import Widget
+from kivy.graphics import Color, Rectangle
+
+from kivymd.app import MDApp
+from kivymd.uix.screen import MDScreen
+from kivymd.uix.screenmanager import MDScreenManager
+from kivymd.uix.boxlayout import MDBoxLayout
+from kivymd.uix.floatlayout import MDFloatLayout
+from kivymd.uix.button import MDIconButton, MDFlatButton, MDRaisedButton, MDTextButton
+from kivymd.uix.slider import MDSlider
+from kivymd.uix.label import MDLabel
+from kivymd.uix.card import MDCard
+from kivymd.uix.list import (MDList, TwoLineAvatarIconListItem, ImageLeftWidget,
+                              OneLineListItem)
+from kivymd.uix.textfield import MDTextField
+from kivymd.uix.dialog import MDDialog
+from kivymd.uix.menu import MDDropdownMenu
+from kivymd.uix.selectioncontrol import MDCheckbox
+
+try:
+    from mutagen.mp3 import MP3
+    from mutagen.id3 import ID3, APIC
+    from mutagen.flac import FLAC
+    from mutagen.mp4 import MP4
+    HAS_MUTAGEN = True
+except ImportError:
+    HAS_MUTAGEN = False
+
+
+# ============================================================
+# THEMES
+# ============================================================
+THEMES = {
+    'apple_red':    {'name': 'Apple Music',   'primary': 'Red',      'style': 'Light', 'accent': '#FA2D48'},
+    'ocean_blue':   {'name': 'Ocean Blue',    'primary': 'Blue',     'style': 'Light', 'accent': '#007AFF'},
+    'purple_dream': {'name': 'Purple Dream',  'primary': 'Purple',   'style': 'Dark',  'accent': '#AF52DE'},
+    'forest_green': {'name': 'Forest Green',  'primary': 'Green',    'style': 'Dark',  'accent': '#34C759'},
+    'sunset_orange':{'name': 'Sunset Orange', 'primary': 'Orange',   'style': 'Dark',  'accent': '#FF9500'},
+    'midnight':     {'name': 'Midnight',      'primary': 'BlueGrey', 'style': 'Dark',  'accent': '#5AC8FA'},
+    'rose_gold':    {'name': 'Rose Gold',     'primary': 'Pink',     'style': 'Light', 'accent': '#FF6B9D'},
+}
+
+SLEEP_OPTIONS = [0, 15, 30, 45, 60, 90, 120]
+SORT_OPTIONS = ['title', 'artist', 'album', 'duration']
+
+
+# ============================================================
+# AUDIO PLAYER
+# ============================================================
+class AudioPlayer:
+    def __init__(self):
+        self.sound = None
+        self.path = None
+        self.playing = False
+        self.paused = False
+        self._paused_pos = 0
+
+    def load(self, path):
+        self.stop()
+        self.sound = SoundLoader.load(path)
+        self.path = path
+        return self.sound is not None
+
+    def play(self):
+        if not self.sound:
+            return
+        if self.paused:
+            self.sound.play()
+            self.sound.seek(self._paused_pos)
+            self.paused = False
+        else:
+            self.sound.play()
+        self.playing = True
+
+    def pause(self):
+        if self.sound and self.playing:
+            self._paused_pos = self.sound.get_pos()
+            self.sound.stop()
+            self.playing = False
+            self.paused = True
+
+    def toggle(self):
+        self.pause() if self.playing else self.play()
+
+    def stop(self):
+        if self.sound:
+            try:
+                self.sound.stop()
+                self.sound.unload()
+            except Exception:
+                pass
+        self.sound = None
+        self.playing = False
+        self.paused = False
+        self._paused_pos = 0
+
+    def seek(self, pos):
+        if self.sound:
+            if self.paused:
+                self._paused_pos = pos
+            else:
+                self.sound.seek(pos)
+
+    def is_finished(self):
+        if self.sound and self.playing:
+            try:
+                return self.sound.get_pos() >= self.sound.length - 0.3
+            except Exception:
+                return False
+        return False
+
+    @property
+    def position(self):
+        if self.sound:
+            if self.playing:
+                try: return self.sound.get_pos()
+                except Exception: return 0
+            elif self.paused:
+                return self._paused_pos
+        return 0
+
+    @property
+    def duration(self):
+        try: return self.sound.length if self.sound else 0
+        except Exception: return 0
+
+
+# ============================================================
+# MUSIC LIBRARY
+# ============================================================
+class MusicLibrary:
+    def __init__(self, cache_dir):
+        self.songs = []
+        self.cache_dir = cache_dir
+        os.makedirs(cache_dir, exist_ok=True)
+
+    def scan(self):
+        songs = []
+        paths = [
+            '/storage/emulated/0/Music',
+            '/storage/emulated/0/Download',
+            '/storage/emulated/0/DCIM',
+            '/sdcard/Music',
+            '/sdcard/Download',
+        ]
+        exts = {'.mp3', '.m4a', '.wav', '.flac', '.ogg', '.aac', '.opus'}
+        for base in paths:
+            if not os.path.exists(base):
+                continue
+            for root, _, files in os.walk(base):
+                for f in files:
+                    if Path(f).suffix.lower() in exts:
+                        songs.append(self._meta(os.path.join(root, f)))
+        self.songs = songs
+        return songs
+
+    def _meta(self, path):
+        title = Path(path).stem
+        artist = 'Unknown Artist'
+        album = 'Unknown Album'
+        duration = 0
+        cover = None
+        if HAS_MUTAGEN:
+            try:
+                ext = Path(path).suffix.lower()
+                if ext == '.mp3':
+                    a = MP3(path, ID3=ID3)
+                    if a.tags:
+                        if 'TIT2' in a.tags: title = str(a.tags['TIT2'])
+                        if 'TPE1' in a.tags: artist = str(a.tags['TPE1'])
+                        if 'TALB' in a.tags: album = str(a.tags['TALB'])
+                        for t in a.tags.values():
+                            if isinstance(t, APIC):
+                                cover = self._save_cover(path, t.data); break
+                    duration = a.info.length
+                elif ext == '.flac':
+                    a = FLAC(path)
+                    if a.tags:
+                        title  = a.tags.get('title',  [title])[0]
+                        artist = a.tags.get('artist', [artist])[0]
+                        album  = a.tags.get('album',  [album])[0]
+                    if a.pictures:
+                        cover = self._save_cover(path, a.pictures[0].data)
+                    duration = a.info.length
+                elif ext in ('.m4a', '.mp4', '.aac'):
+                    a = MP4(path)
+                    if a.tags:
+                        title  = a.tags.get('\xa9nam', [title])[0]
+                        artist = a.tags.get('\xa9ART', [artist])[0]
+                        album  = a.tags.get('\xa9alb', [album])[0]
+                        cov = a.tags.get('covr')
+                        if cov: cover = self._save_cover(path, bytes(cov[0]))
+                    duration = a.info.length
+            except Exception as e:
+                print(f"[meta] {path}: {e}")
+        return {'path': path, 'title': title, 'artist': artist,
+                'album': album, 'duration': duration, 'cover': cover}
+
+    def _save_cover(self, path, data):
+        try:
+            key = hashlib.md5(path.encode()).hexdigest()
+            out = os.path.join(self.cache_dir, f'{key}.jpg')
+            if not os.path.exists(out):
+                with open(out, 'wb') as f:
+                    f.write(data)
+            return out
+        except Exception:
+            return None
+
+    def by_path(self, path):
+        for s in self.songs:
+            if s['path'] == path:
+                return s
+        return None
+
+
+# ============================================================
+# CUSTOM WIDGETS
+# ============================================================
+class Equalizer(Widget):
+    """Animated 5-bar visual equalizer"""
+    playing = BooleanProperty(False)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._bar_heights = [6, 6, 6, 6, 6]
+        Clock.schedule_interval(self._tick, 0.1)
+
+    def _tick(self, dt):
+        if self.playing:
+            self._bar_heights = [random.randint(8, 34) for _ in range(5)]
+        else:
+            self._bar_heights = [6, 6, 6, 6, 6]
+        self._redraw()
+
+    def _redraw(self):
+        self.canvas.clear()
+        bar_w = dp(4)
+        gap = dp(4)
+        total_w = bar_w * 5 + gap * 4
+        start_x = self.center_x - total_w / 2
+        with self.canvas:
+            Color(1, 1, 1, 0.9)
+            for i, h in enumerate(self._bar_heights):
+                Rectangle(
+                    pos=(start_x + i * (bar_w + gap), self.y),
+                    size=(bar_w, dp(h))
+                )
+
+
+class MiniPlayer(MDBoxLayout):
+    title = StringProperty('Not Playing')
+    artist = StringProperty('')
+    cover = StringProperty('')
+    play_icon = StringProperty('play')
+    progress = NumericProperty(0)
+
+
+# ============================================================
+# SCREEN STUBS
+# ============================================================
+class LibraryScreen(MDScreen):
+    pass
+
+
+class PlaylistsScreen(MDScreen):
+    pass
+
+
+class PlaylistDetailScreen(MDScreen):
+    pass
+
+
+class SearchScreen(MDScreen):
+    pass
+
+
+class HomeScreen(MDScreen):
+    pass
+
+
+class SettingsScreen(MDScreen):
+    pass
+
+
+class PlayerScreen(MDScreen):
+    title = StringProperty('')
+    artist = StringProperty('')
+    cover = StringProperty('')
+    play_icon = StringProperty('play')
+    repeat_icon = StringProperty('repeat')
+    is_favorite = BooleanProperty(False)
+    sleep_label = StringProperty('Sleep')
+    eq_playing = BooleanProperty(False)
+
+    # Swipe gesture tracking
+    _swipe_x = NumericProperty(0)
+    _swipe_y = NumericProperty(0)
+
+    def on_touch_down(self, touch):
+        self._swipe_x = touch.x
+        self._swipe_y = touch.y
+        return super().on_touch_down(touch)
+
+    def on_touch_up(self, touch):
+        dx = touch.x - self._swipe_x
+        dy = touch.y - self._swipe_y
+        if abs(dx) > dp(80) and abs(dx) > abs(dy) * 1.5:
+            from kivy.app import App
+            app = App.get_running_app()
+            if dx > 0:
+                app.previous_track()
+            else:
+                app.next_track()
+        return super().on_touch_up(touch)
+
+
+class MainScreen(MDScreen):
+    pass
+
+
+class RootManager(MDScreenManager):
+    pass
+
+
+# ============================================================
+# KV LANGUAGE
+# ============================================================
+KV = '''
+<MiniPlayer>:
+    orientation: 'vertical'
+    size_hint_y: None
+    height: dp(68)
+    md_bg_color: app.surface_color
+    MDBoxLayout:
+        size_hint_y: None
+        height: dp(64)
+        padding: [dp(8), dp(4)]
+        spacing: dp(8)
+        MDCard:
+            size_hint: None, None
+            size: dp(48), dp(48)
+            radius: [dp(8),]
+            pos_hint: {'center_y': 0.5}
+            FitImage:
+                source: root.cover or ''
+        MDBoxLayout:
+            orientation: 'vertical'
+            spacing: dp(2)
+            pos_hint: {'center_y': 0.5}
+            MDLabel:
+                text: root.title or 'Not Playing'
+                bold: True
+                font_size: '14sp'
+                shorten: True
+                shorten_from: 'right'
+            MDLabel:
+                text: root.artist or ''
+                font_size: '12sp'
+                theme_text_color: 'Secondary'
+                shorten: True
+                shorten_from: 'right'
+        MDIconButton:
+            icon: root.play_icon
+            pos_hint: {'center_y': 0.5}
+            on_release: app.toggle_play()
+        MDIconButton:
+            icon: 'skip-next'
+            pos_hint: {'center_y': 0.5}
+            on_release: app.next_track()
+    MDProgressBar:
+        id: progress_bar
+        value: root.progress
+        size_hint_y: None
+        height: dp(2)
+
+
+<HomeScreen>:
+    MDBoxLayout:
+        orientation: 'vertical'
+        MDTopAppBar:
+            title: 'Nova'
+            elevation: 0
+        ScrollView:
+            MDBoxLayout:
+                orientation: 'vertical'
+                padding: dp(16)
+                spacing: dp(12)
+                adaptive_height: True
+                MDLabel:
+                    text: 'Welcome 🎧'
+                    bold: True
+                    font_size: '28sp'
+                    size_hint_y: None
+                    height: dp(44)
+                MDLabel:
+                    text: app.stats_text
+                    theme_text_color: 'Secondary'
+                    size_hint_y: None
+                    height: dp(30)
+                Widget:
+                    size_hint_y: None
+                    height: dp(12)
+                MDCard:
+                    size_hint_y: None
+                    height: dp(110)
+                    radius: [dp(16),]
+                    padding: dp(16)
+                    on_release: app.switch_tab('library')
+                    MDBoxLayout:
+                        orientation: 'vertical'
+                        spacing: dp(6)
+                        MDLabel:
+                            text: '❤️  Favorites'
+                            bold: True
+                            font_size: '18sp'
+                        MDLabel:
+                            text: app.fav_count_text
+                            theme_text_color: 'Secondary'
+                            font_size: '14sp'
+                MDCard:
+                    size_hint_y: None
+                    height: dp(110)
+                    radius: [dp(16),]
+                    padding: dp(16)
+                    on_release: app.switch_tab('playlists')
+                    MDBoxLayout:
+                        orientation: 'vertical'
+                        spacing: dp(6)
+                        MDLabel:
+                            text: '📝  Playlists'
+                            bold: True
+                            font_size: '18sp'
+                        MDLabel:
+                            text: app.playlist_count_text
+                            theme_text_color: 'Secondary'
+                            font_size: '14sp'
+                MDCard:
+                    size_hint_y: None
+                    height: dp(110)
+                    radius: [dp(16),]
+                    padding: dp(16)
+                    MDBoxLayout:
+                        orientation: 'vertical'
+                        spacing: dp(6)
+                        MDLabel:
+                            text: '🕐  Recently Played'
+                            bold: True
+                            font_size: '18sp'
+                        MDLabel:
+                            text: app.recent_count_text
+                            theme_text_color: 'Secondary'
+                            font_size: '14sp'
+
+
+<LibraryScreen>:
+    MDBoxLayout:
+        orientation: 'vertical'
+        MDTopAppBar:
+            title: 'Library'
+            elevation: 0
+            right_action_items: [['sort', lambda x: app.cycle_sort()]]
+        MDBoxLayout:
+            size_hint_y: None
+            height: dp(44)
+            padding: [dp(8), 0]
+            spacing: dp(4)
+            MDTextButton:
+                text: 'All'
+                theme_text_color: 'Custom'
+                text_color: app.filter_color('all')
+                on_release: app.set_library_filter('all')
+            MDTextButton:
+                text: '❤️'
+                theme_text_color: 'Custom'
+                text_color: app.filter_color('fav')
+                on_release: app.set_library_filter('fav')
+            MDTextButton:
+                text: '🕐'
+                theme_text_color: 'Custom'
+                text_color: app.filter_color('recent')
+                on_release: app.set_library_filter('recent')
+            Widget:
+            MDLabel:
+                text: app.sort_label
+                theme_text_color: 'Secondary'
+                font_size: '12sp'
+                size_hint_x: None
+                width: dp(80)
+                halign: 'right'
+        ScrollView:
+            MDList:
+                id: song_list
+                spacing: dp(2)
+
+
+<PlaylistsScreen>:
+    MDBoxLayout:
+        orientation: 'vertical'
+        MDTopAppBar:
+            title: 'Playlists'
+            elevation: 0
+            right_action_items: [['plus', lambda x: app.new_playlist_dialog()]]
+        ScrollView:
+            MDList:
+                id: playlist_list
+                spacing: dp(4)
+
+
+<PlaylistDetailScreen>:
+    MDBoxLayout:
+        orientation: 'vertical'
+        MDTopAppBar:
+            title: root.title_text
+            elevation: 0
+            left_action_items: [['arrow-left', lambda x: app.back_to_playlists()]]
+            right_action_items: [['play', lambda x: app.play_playlist(root.playlist_name)], ['delete', lambda x: app.delete_playlist(root.playlist_name)]]
+        ScrollView:
+            MDList:
+                id: playlist_songs
+                spacing: dp(2)
+
+
+<SearchScreen>:
+    MDBoxLayout:
+        orientation: 'vertical'
+        MDTopAppBar:
+            title: 'Search'
+            elevation: 0
+        MDBoxLayout:
+            padding: dp(12)
+            size_hint_y: None
+            height: dp(70)
+            MDTextField:
+                id: search_input
+                hint_text: 'Search songs, artists, albums...'
+                mode: 'round'
+                on_text: app.search(self.text)
+        MDBoxLayout:
+            id: history_box
+            size_hint_y: None
+            height: dp(44)
+            padding: [dp(8), 0]
+            spacing: dp(4)
+        ScrollView:
+            MDList:
+                id: search_results
+
+
+<PlayerScreen>:
+    MDFloatLayout:
+        Image:
+            source: root.cover or ''
+            allow_stretch: True
+            keep_ratio: False
+            opacity: 0.35
+        MDBoxLayout:
+            canvas.before:
+                Color:
+                    rgba: 0, 0, 0, 0.78
+                Rectangle:
+                    pos: self.pos
+                    size: self.size
+            orientation: 'vertical'
+            padding: dp(20)
+            spacing: dp(10)
+            MDBoxLayout:
+                size_hint_y: None
+                height: dp(48)
+                MDIconButton:
+                    icon: 'chevron-down'
+                    on_release: app.close_player()
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 1
+                Widget:
+                Equalizer:
+                    size_hint: None, None
+                    size: dp(48), dp(36)
+                    pos_hint: {'center_y': 0.5}
+                    playing: root.eq_playing
+                Widget:
+                MDIconButton:
+                    icon: root.favorite_icon if hasattr(root, 'favorite_icon') else ('heart' if root.is_favorite else 'heart-outline')
+                    on_release: app.toggle_favorite_current()
+                    theme_text_color: 'Custom'
+                    text_color: (1, 0.2, 0.3, 1) if root.is_favorite else (1, 1, 1, 1)
+                MDIconButton:
+                    icon: 'playlist-plus'
+                    on_release: app.add_current_to_playlist()
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 1
+            Widget:
+            MDCard:
+                size_hint: None, None
+                size: dp(280), dp(280)
+                pos_hint: {'center_x': 0.5}
+                radius: [dp(16),]
+                elevation: 8
+                FitImage:
+                    source: root.cover or ''
+            MDLabel:
+                text: root.title or 'No Track'
+                bold: True
+                font_size: '22sp'
+                halign: 'center'
+                size_hint_y: None
+                height: dp(40)
+                theme_text_color: 'Custom'
+                text_color: 1, 1, 1, 1
+                shorten: True
+                shorten_from: 'right'
+            MDLabel:
+                text: root.artist or ''
+                font_size: '16sp'
+                halign: 'center'
+                size_hint_y: None
+                height: dp(30)
+                theme_text_color: 'Custom'
+                text_color: 0.75, 0.75, 0.75, 1
+            MDBoxLayout:
+                size_hint_y: None
+                height: dp(40)
+                MDLabel:
+                    id: current_time
+                    text: '0:00'
+                    size_hint_x: None
+                    width: dp(48)
+                    theme_text_color: 'Custom'
+                    text_color: 0.75, 0.75, 0.75, 1
+                MDSlider:
+                    id: seek_slider
+                    min: 0
+                    max: 100
+                    value: 0
+                    on_touch_down: app.user_seeking = True if self.collide_point(*args[1].pos) else app.user_seeking
+                    on_touch_up: app.seek_slider(self.value)
+                MDLabel:
+                    id: total_time
+                    text: '0:00'
+                    size_hint_x: None
+                    width: dp(48)
+                    halign: 'right'
+                    theme_text_color: 'Custom'
+                    text_color: 0.75, 0.75, 0.75, 1
+            MDBoxLayout:
+                size_hint_y: None
+                height: dp(80)
+                spacing: dp(4)
+                MDIconButton:
+                    icon: 'shuffle'
+                    on_release: app.toggle_shuffle()
+                    theme_text_color: 'Custom'
+                    text_color: (1, 1, 1, 1) if app.shuffle else (0.4, 0.4, 0.4, 1)
+                MDIconButton:
+                    icon: 'skip-previous'
+                    on_release: app.previous_track()
+                    icon_size: dp(38)
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 1
+                MDIconButton:
+                    icon: root.play_icon
+                    on_release: app.toggle_play()
+                    icon_size: dp(58)
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 1
+                MDIconButton:
+                    icon: 'skip-next'
+                    on_release: app.next_track()
+                    icon_size: dp(38)
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 1
+                MDIconButton:
+                    icon: root.repeat_icon
+                    on_release: app.toggle_repeat()
+                    theme_text_color: 'Custom'
+                    text_color: (1, 1, 1, 1) if app.repeat_mode > 0 else (0.4, 0.4, 0.4, 1)
+            MDBoxLayout:
+                size_hint_y: None
+                height: dp(48)
+                spacing: dp(8)
+                MDIconButton:
+                    icon: 'weather-night'
+                    on_release: app.cycle_sleep_timer()
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 0.85
+                MDLabel:
+                    text: root.sleep_label
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 0.85
+                    font_size: '13sp'
+                Widget:
+                MDIconButton:
+                    icon: 'microphone'
+                    on_release: app.show_lyrics()
+                    theme_text_color: 'Custom'
+                    text_color: 1, 1, 1, 0.85
+
+
+<SettingsScreen>:
+    MDBoxLayout:
+        orientation: 'vertical'
+        MDTopAppBar:
+            title: 'Settings'
+            elevation: 0
+        ScrollView:
+            MDBoxLayout:
+                orientation: 'vertical'
+                padding: dp(12)
+                spacing: dp(12)
+                adaptive_height: True
+                MDLabel:
+                    text: 'Color Theme'
+                    bold: True
+                    font_size: '20sp'
+                    size_hint_y: None
+                    height: dp(36)
+                MDGridLayout:
+                    id: theme_grid
+                    cols: 2
+                    spacing: dp(10)
+                    adaptive_height: True
+                    row_default_height: dp(60)
+                    row_force_default: True
+                Widget:
+                    size_hint_y: None
+                    height: dp(20)
+                MDLabel:
+                    text: 'About'
+                    bold: True
+                    font_size: '20sp'
+                    size_hint_y: None
+                    height: dp(36)
+                MDLabel:
+                    text: 'Nova • Offline Music Player v2.0\\nBuilt with KivyMD + Python'
+                    theme_text_color: 'Secondary'
+                    size_hint_y: None
+                    height: dp(60)
+
+
+<MainScreen>:
+    MDBoxLayout:
+        orientation: 'vertical'
+        MDScreenManager:
+            id: content_manager
+            HomeScreen:
+                name: 'home'
+            LibraryScreen:
+                name: 'library'
+            PlaylistsScreen:
+                name: 'playlists'
+            PlaylistDetailScreen:
+                name: 'playlist_detail'
+            SearchScreen:
+                name: 'search'
+            SettingsScreen:
+                name: 'settings'
+        MiniPlayer:
+            id: mini_player
+            on_touch_down: app.open_player() if self.collide_point(*args[1].pos) else None
+        MDBoxLayout:
+            size_hint_y: None
+            height: dp(64)
+            md_bg_color: app.surface_color
+            padding: [dp(4), 0]
+            MDIconButton:
+                icon: 'home'
+                pos_hint: {'center_y': 0.5}
+                theme_text_color: 'Custom'
+                text_color: app.nav_color('home')
+                on_release: app.switch_tab('home')
+            MDIconButton:
+                icon: 'library-music'
+                pos_hint: {'center_y': 0.5}
+                theme_text_color: 'Custom'
+                text_color: app.nav_color('library')
+                on_release: app.switch_tab('library')
+            MDIconButton:
+                icon: 'playlist-music'
+                pos_hint: {'center_y': 0.5}
+                theme_text_color: 'Custom'
+                text_color: app.nav_color('playlists')
+                on_release: app.switch_tab('playlists')
+            MDIconButton:
+                icon: 'magnify'
+                pos_hint: {'center_y': 0.5}
+                theme_text_color: 'Custom'
+                text_color: app.nav_color('search')
+                on_release: app.switch_tab('search')
+            MDIconButton:
+                icon: 'cog'
+                pos_hint: {'center_y': 0.5}
+                theme_text_color: 'Custom'
+                text_color: app.nav_color('settings')
+                on_release: app.switch_tab('settings')
+
+
+<RootManager>:
+    MainScreen:
+        name: 'main'
+    PlayerScreen:
+        name: 'player'
+'''
+
+
+# ============================================================
+# MAIN APP
+# ============================================================
+class NovaApp(MDApp):
+    theme_key = StringProperty('apple_red')
+    surface_color = ListProperty([0.96, 0.96, 0.97, 1])
+    accent_color = ListProperty([0.98, 0.18, 0.28, 1])
+    stats_text = StringProperty('Scanning library...')
+    fav_count_text = StringProperty('0 songs')
+    playlist_count_text = StringProperty('0 playlists')
+    recent_count_text = StringProperty('0 played')
+    sort_label = StringProperty('Title')
+
+    shuffle = BooleanProperty(False)
+    repeat_mode = NumericProperty(0)
+    user_seeking = BooleanProperty(False)
+
+    library_filter = StringProperty('all')
+    sort_by = StringProperty('title')
+    sort_reverse = BooleanProperty(False)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.player = AudioPlayer()
+        self.library = MusicLibrary(self._cache_dir())
+        self.current_song = None
+        self.queue = []
+        self.queue_index = -1
+        self.current_tab = 'home'
+
+        # New feature states
+        self.favorites = []        # list of paths
+        self.recent = []           # list of paths
+        self.playlists = {}        # {name: [paths]}
+        self.search_history = []   # list of queries
+        self._sleep_event = None
+        self._sleep_minutes = 0
+        self._lyrics = []
+        self._dialog = None
+
+        self._settings_file = self._settings_path()
+        self._playlists_file = self._playlists_path()
+
+    # ---------- paths ----------
+    def _cache_dir(self):
+        try:
+            from android.storage import app_storage_path
+            return os.path.join(app_storage_path(), 'covers')
+        except Exception:
+            return os.path.join(os.getcwd(), 'covers')
+
+    def _settings_path(self):
+        try:
+            from android.storage import app_storage_path
+            return os.path.join(app_storage_path(), 'settings.json')
+        except Exception:
+            return os.path.join(os.getcwd(), 'settings.json')
+
+    def _playlists_path(self):
+        try:
+            from android.storage import app_storage_path
+            return os.path.join(app_storage_path(), 'playlists.json')
+        except Exception:
+            return os.path.join(os.getcwd(), 'playlists.json')
+
+    # ---------- lifecycle ----------
+    def build(self):
+        self.title = 'Nova'
+        Window.clearcolor = (1, 1, 1, 1)
+        self.theme_cls.primary_palette = 'Red'
+        self.theme_cls.accent_palette = 'Red'
+        self.theme_cls.theme_style = 'Light'
+
+        self._load_settings()
+        self._load_playlists()
+        self._request_permissions()
+        self._apply_theme(self.theme_key, initial=True)
+
+        root = Builder.load_string(KV)
+        self.root_widget = root
+
+        Clock.schedule_once(lambda dt: self._populate_themes(), 0.2)
+        Clock.schedule_once(lambda dt: self._populate_playlists(), 0.3)
+        threading.Thread(target=self._scan_music, daemon=True).start()
+        Clock.schedule_interval(self._update_ui, 0.25)
+        return root
+
+    def on_start(self):
+        Clock.schedule_interval(self._check_finished, 0.5)
+
+    def _request_permissions(self):
+        try:
+            from android.permissions import request_permissions, Permission
+            try:
+                from android import api_version
+                if api_version >= 33:
+                    perms = [Permission.READ_MEDIA_AUDIO]
+                else:
+                    perms = [Permission.READ_EXTERNAL_STORAGE]
+            except Exception:
+                perms = [Permission.READ_EXTERNAL_STORAGE]
+            request_permissions(perms)
+        except Exception:
+            pass
+
+    # ---------- settings persistence ----------
+    def _load_settings(self):
+        try:
+            with open(self._settings_file, 'r') as f:
+                data = json.load(f)
+            self.theme_key = data.get('theme', 'apple_red')
+            self.shuffle = data.get('shuffle', False)
+            self.repeat_mode = data.get('repeat_mode', 0)
+            self.favorites = data.get('favorites', [])
+            self.recent = data.get('recent', [])
+            self.search_history = data.get('search_history', [])
+            self.sort_by = data.get('sort_by', 'title')
+        except Exception:
+            pass
+        self._update_home_stats()
+        self._update_sort_label()
+
+    def _save_settings(self):
+        try:
+            with open(self._settings_file, 'w') as f:
+                json.dump({
+                    'theme': self.theme_key,
+                    'shuffle': self.shuffle,
+                    'repeat_mode': self.repeat_mode,
+                    'favorites': self.favorites,
+                    'recent': self.recent[:50],
+                    'search_history': self.search_history[:10],
+                    'sort_by': self.sort_by,
+                }, f)
+        except Exception:
+            pass
+
+    def _load_playlists(self):
+        try:
+            with open(self._playlists_file, 'r') as f:
+                self.playlists = json.load(f)
+        except Exception:
+            self.playlists = {}
+
+    def _save_playlists(self):
+        try:
+            with open(self._playlists_file, 'w') as f:
+                json.dump(self.playlists, f)
+        except Exception:
+            pass
+
+    # ---------- theme ----------
+    def _apply_theme(self, key, initial=False):
+        theme = THEMES.get(key, THEMES['apple_red'])
+        self.theme_key = key
+        self.theme_cls.primary_palette = theme['primary']
+        self.theme_cls.accent_palette = theme['primary']
+        self.theme_cls.theme_style = theme['style']
+
+        if theme['style'] == 'Dark':
+            self.surface_color = [0.12, 0.12, 0.14, 1]
+        else:
+            self.surface_color = [0.96, 0.96, 0.97, 1]
+
+        self.accent_color = list(get_color_from_hex(theme['accent']))
+        self._save_settings()
+        if not initial:
+            Clock.schedule_once(lambda dt: self._repopulate_all(), 0.1)
+
+    def set_theme(self, key):
+        self._apply_theme(key)
+
+    def _repopulate_all(self):
+        self._populate_themes()
+        self._populate_songs()
+        self._populate_playlists()
+
+    def nav_color(self, tab):
+        active = (tab == self.current_tab) or \
+                 (tab == 'playlists' and self.current_tab == 'playlist_detail')
+        if active:
+            return list(self.accent_color)
+        return [0.55, 0.55, 0.55, 1]
+
+    def filter_color(self, f):
+        if f == self.library_filter:
+            return list(self.accent_color)
+        return [0.55, 0.55, 0.55, 1]
+
+    # ---------- scanning ----------
+    def _scan_music(self):
+        try:
+            songs = self.library.scan()
+        except Exception as e:
+            print(f"scan error: {e}")
+            songs = []
+        Clock.schedule_once(lambda dt: self._on_scanned(songs), 0)
+
+    def _on_scanned(self, songs):
+        self.stats_text = f'{len(songs)} songs in your library'
+        self._populate_songs()
+        self._update_home_stats()
+        if songs:
+            self.queue = list(songs)
+            self._load_song(songs[0], play=False)
+
+    def _update_home_stats(self):
+        self.fav_count_text = f'{len(self.favorites)} songs'
+        self.playlist_count_text = f'{len(self.playlists)} playlists'
+        self.recent_count_text = f'{len(self.recent)} played'
+
+    def _update_sort_label(self):
+        labels = {'title': 'Title', 'artist': 'Artist', 'album': 'Album', 'duration': 'Duration'}
+        self.sort_label = labels.get(self.sort_by, 'Title')
+
+    # ---------- library view ----------
+    def set_library_filter(self, f):
+        self.library_filter = f
+        self._populate_songs()
+
+    def cycle_sort(self):
+        idx = SORT_OPTIONS.index(self.sort_by) if self.sort_by in SORT_OPTIONS else 0
+        self.sort_by = SORT_OPTIONS[(idx + 1) % len(SORT_OPTIONS)]
+        self._update_sort_label()
+        self._save_settings()
+        self._populate_songs()
+
+    def _get_filtered_songs(self):
+        if self.library_filter == 'fav':
+            songs = [self.library.by_path(p) for p in self.favorites]
+            songs = [s for s in songs if s]
+        elif self.library_filter == 'recent':
+            songs = [self.library.by_path(p) for p in self.recent]
+            songs = [s for s in songs if s]
+        else:
+            songs = list(self.library.songs)
+
+        if self.sort_by == 'title':
+            songs.sort(key=lambda s: s['title'].lower(), reverse=self.sort_reverse)
+        elif self.sort_by == 'artist':
+            songs.sort(key=lambda s: s['artist'].lower(), reverse=self.sort_reverse)
+        elif self.sort_by == 'album':
+            songs.sort(key=lambda s: s['album'].lower(), reverse=self.sort_reverse)
+        elif self.sort_by == 'duration':
+            songs.sort(key=lambda s: s['duration'], reverse=self.sort_reverse)
+        return songs
+
+    def _populate_songs(self):
+        try:
+            screen = self.root_widget.get_screen('main')
+            lib = screen.ids.content_manager.get_screen('library')
+            song_list = lib.ids.song_list
+        except Exception:
+            return
+        song_list.clear_widgets()
+        songs = self._get_filtered_songs()
+        for song in songs[:500]:
+            item = TwoLineAvatarIconListItem(
+                text=song['title'],
+                secondary_text=f"{song['artist']} • {song['album']}",
+                on_release=lambda x, s=song: self.play_song(s),
+            )
+            try:
+                img = ImageLeftWidget(source=song['cover'] or '')
+                item.add_widget(img)
+            except Exception:
+                pass
+            song_list.add_widget(item)
+
+    def _populate_themes(self):
+        try:
+            screen = self.root_widget.get_screen('main')
+            s = screen.ids.content_manager.get_screen('settings')
+            grid = s.ids.theme_grid
+        except Exception:
+            return
+        grid.clear_widgets()
+        for key, theme in THEMES.items():
+            accent = get_color_from_hex(theme['accent'])
+            label = theme['name']
+            if key == self.theme_key:
+                label = f'✓ {label}'
+            btn = MDRaisedButton(
+                text=label,
+                md_bg_color=accent,
+                on_release=lambda x, k=key: self.set_theme(k),
+                size_hint=(1, None),
+                height=dp(56),
+            )
+            grid.add_widget(btn)
+
+    # ---------- playlists ----------
+    def _populate_playlists(self):
+        try:
+            screen = self.root_widget.get_screen('main')
+            ps = screen.ids.content_manager.get_screen('playlists')
+            playlist_list = ps.ids.playlist_list
+        except Exception:
+            return
+        playlist_list.clear_widgets()
+        if not self.playlists:
+            playlist_list.add_widget(MDLabel(
+                text='No playlists yet. Tap + to create one.',
+                halign='center',
+                theme_text_color='Secondary',
+                size_hint_y=None,
+                height=dp(60),
+            ))
+            return
+        for name, songs in self.playlists.items():
+            item = OneLineListItem(
+                text=f'{name}  ({len(songs)})',
+                on_release=lambda x, n=name: self.open_playlist(n),
+            )
+            playlist_list.add_widget(item)
+
+    def new_playlist_dialog(self):
+        content = MDBoxLayout(orientation='vertical', size_hint_y=None, height=dp(80))
+        text_field = MDTextField(hint_text='Playlist name')
+        content.add_widget(text_field)
+
+        def create(instance):
+            name = text_field.text.strip()
+            if name and name not in self.playlists:
+                self.playlists[name] = []
+                self._save_playlists()
+                self._populate_playlists()
+                self._update_home_stats()
+            self._dialog.dismiss()
+
+        self._dialog = MDDialog(
+            title='New Playlist',
+            type='custom',
+            content_cls=content,
+            buttons=[
+                MDFlatButton(text='CANCEL', on_release=lambda x: self._dialog.dismiss()),
+                MDRaisedButton(text='CREATE', on_release=create),
+            ],
+        )
+        self._dialog.open()
+
+    def open_playlist(self, name):
+        if name not in self.playlists:
+            return
+        try:
+            screen = self.root_widget.get_screen('main')
+            detail = screen.ids.content_manager.get_screen('playlist_detail')
+            detail.title_text = name
+            detail.playlist_name = name
+            songs_list = detail.ids.playlist_songs
+            songs_list.clear_widgets()
+            paths = self.playlists[name]
+            if not paths:
+                songs_list.add_widget(MDLabel(
+                    text='Empty playlist. Add songs from the player.',
+                    halign='center',
+                    theme_text_color='Secondary',
+                    size_hint_y=None,
+                    height=dp(60),
+                ))
+            for p in paths:
+                song = self.library.by_path(p)
+                if not song:
+                    continue
+                item = TwoLineAvatarIconListItem(
+                    text=song['title'],
+                    secondary_text=song['artist'],
+                    on_release=lambda x, s=song: self.play_song(s),
+                )
+                try:
+                    item.add_widget(ImageLeftWidget(source=song['cover'] or ''))
+                except Exception:
+                    pass
+                songs_list.add_widget(item)
+            screen.ids.content_manager.current = 'playlist_detail'
+            self.current_tab = 'playlist_detail'
+        except Exception as e:
+            print(f'open_playlist error: {e}')
+
+    def back_to_playlists(self):
+        try:
+            screen = self.root_widget.get_screen('main')
+            screen.ids.content_manager.current = 'playlists'
+            self.current_tab = 'playlists'
+        except Exception:
+            pass
+
+    def delete_playlist(self, name):
+        if name in self.playlists:
+            del self.playlists[name]
+            self._save_playlists()
+            self._populate_playlists()
+            self._update_home_stats()
+            self.back_to_playlists()
+
+    def play_playlist(self, name):
+        if name not in self.playlists:
+            return
+        songs = [self.library.by_path(p) for p in self.playlists[name]]
+        songs = [s for s in songs if s]
+        if songs:
+            self.queue = songs
+            self.queue_index = 0
+            self._load_song(songs[0], play=True)
+
+    def add_current_to_playlist(self):
+        if not self.current_song:
+            return
+        if not self.playlists:
+            self.new_playlist_dialog()
+            return
+        items = [{'text': f'{name} ({len(songs)})',
+                  'on_release': lambda n=name: self._add_to_playlist(self.current_song, n)}
+                 for name, songs in self.playlists.items()]
+        items.append({'text': '+ New Playlist',
+                      'on_release': lambda: self.new_playlist_dialog()})
+        menu = MDDropdownMenu(
+            caller=self.root_widget.get_screen('player'),
+            items=items,
+            width_mult=3,
+        )
+        menu.open()
+
+    def _add_to_playlist(self, song, name):
+        if name in self.playlists and song['path'] not in self.playlists[name]:
+            self.playlists[name].append(song['path'])
+            self._save_playlists()
+            self._populate_playlists()
+            self._update_home_stats()
+
+    # ---------- favorites ----------
+    def toggle_favorite_current(self):
+        if self.current_song:
+            self.toggle_favorite(self.current_song)
+
+    def toggle_favorite(self, song):
+        path = song['path']
+        if path in self.favorites:
+            self.favorites.remove(path)
+        else:
+            self.favorites.append(path)
+        self._save_settings()
+        self._update_home_stats()
+        self._update_player_screen()
+        if self.library_filter == 'fav':
+            self._populate_songs()
+
+    def _is_favorite(self, song):
+        return song and song['path'] in self.favorites
+
+    # ---------- recent ----------
+    def _add_to_recent(self, song):
+        path = song['path']
+        if path in self.recent:
+            self.recent.remove(path)
+        self.recent.insert(0, path)
+        self.recent = self.recent[:50]
+        self._save_settings()
+        self._update_home_stats()
+
+    # ---------- search ----------
+    def search(self, query):
+        try:
+            screen = self.root_widget.get_screen('main')
+            s = screen.ids.content_manager.get_screen('search')
+            results = s.ids.search_results
+        except Exception:
+            return
+        results.clear_widgets()
+        q = (query or '').strip().lower()
+        if not q:
+            self._show_search_history()
+            return
+        self._hide_search_history()
+        matches = [
+            song for song in self.library.songs
+            if q in song['title'].lower()
+            or q in song['artist'].lower()
+            or q in song['album'].lower()
+        ]
+        for song in matches[:200]:
+            item = TwoLineAvatarIconListItem(
+                text=song['title'],
+                secondary_text=song['artist'],
+                on_release=lambda x, s=song: self._play_from_search(s, q),
+            )
+            try:
+                item.add_widget(ImageLeftWidget(source=song['cover'] or ''))
+            except Exception:
+                pass
+            results.add_widget(item)
+
+    def _play_from_search(self, song, query):
+        if query and query not in self.search_history:
+            self.search_history.insert(0, query)
+            self.search_history = self.search_history[:10]
+            self._save_settings()
+        self.play_song(song)
+
+    def _show_search_history(self):
+        try:
+            screen = self.root_widget.get_screen('main')
+            s = screen.ids.content_manager.get_screen('search')
+            hb = s.ids.history_box
+        except Exception:
+            return
+        hb.clear_widgets()
+        if not self.search_history:
+            return
+        hb.add_widget(MDLabel(
+            text='Recent:',
+            theme_text_color='Secondary',
+            size_hint_x=None,
+            width=dp(70),
+            font_size='12sp',
+        ))
+        for q in self.search_history[:4]:
+            btn = MDTextButton(
+                text=q,
+                on_release=lambda x, qq=q: self._apply_history_search(qq),
+                theme_text_color='Custom',
+                text_color=list(self.accent_color),
+                font_size='12sp',
+            )
+            hb.add_widget(btn)
+
+    def _apply_history_search(self, query):
+        try:
+            screen = self.root_widget.get_screen('main')
+            s = screen.ids.content_manager.get_screen('search')
+            s.ids.search_input.text = query
+        except Exception:
+            pass
+
+    def _hide_search_history(self):
+        try:
+            screen = self.root_widget.get_screen('main')
+            s = screen.ids.content_manager.get_screen('search')
+            s.ids.history_box.clear_widgets()
+        except Exception:
+            pass
+
+    # ---------- tabs ----------
+    def switch_tab(self, name):
+        self.current_tab = name
+        try:
+            screen = self.root_widget.get_screen('main')
+            screen.ids.content_manager.current = name
+            if name == 'playlists':
+                self._populate_playlists()
+            if name == 'search':
+                self._show_search_history()
+        except Exception:
+            pass
+
+    # ---------- playback ----------
+    def _load_song(self, song, play=True):
+        self.current_song = song
+        if not self.player.load(song['path']):
+            return False
+        try:
+            self.queue_index = self.queue.index(song)
+        except ValueError:
+            self.queue_index = -1
+        if play:
+            self.player.play()
+            self._add_to_recent(song)
+        self._update_mini_player()
+        return True
+
+    def play_song(self, song):
+        self._load_song(song, play=True)
+        self._update_player_screen()
+
+    def toggle_play(self):
+        if not self.player.sound and self.queue:
+            self.play_song(self.queue[0])
+            return
+        self.player.toggle()
+        self._update_mini_player()
+        self._update_player_screen()
+
+    def next_track(self):
+        if not self.queue:
+            return
+        if self.shuffle:
+            idx = random.randint(0, len(self.queue) - 1)
+        else:
+            idx = self.queue_index + 1
+            if idx >= len(self.queue):
+                if self.repeat_mode == 1:
+                    idx = 0
+                else:
+                    self.player.stop()
+                    self._update_mini_player()
+                    return
+        self.play_song(self.queue[idx])
+
+    def previous_track(self):
+        if not self.queue:
+            return
+        idx = self.queue_index - 1
+        if idx < 0:
+            idx = len(self.queue) - 1 if self.repeat_mode == 1 else 0
+        self.play_song(self.queue[idx])
+
+    def toggle_shuffle(self):
+        self.shuffle = not self.shuffle
+        self._save_settings()
+        self._update_player_screen()
+
+    def toggle_repeat(self):
+        self.repeat_mode = (self.repeat_mode + 1) % 3
+        self._save_settings()
+        self._update_player_screen()
+
+    def seek_slider(self, value):
+        if self.user_seeking:
+            dur = self.player.duration
+            if dur > 0:
+                self.player.seek(dur * value / 100)
+        self.user_seeking = False
+
+    # ---------- sleep timer ----------
+    def cycle_sleep_timer(self):
+        idx = SLEEP_OPTIONS.index(self._sleep_minutes) if self._sleep_minutes in SLEEP_OPTIONS else 0
+        next_idx = (idx + 1) % len(SLEEP_OPTIONS)
+        minutes = SLEEP_OPTIONS[next_idx]
+        self._set_sleep_timer(minutes)
+
+    def _set_sleep_timer(self, minutes):
+        if self._sleep_event:
+            self._sleep_event.cancel()
+            self._sleep_event = None
+        if minutes <= 0:
+            self._sleep_minutes = 0
+            self._update_sleep_label()
+            return
+        self._sleep_minutes = minutes
+
+        def stop(dt):
+            self.player.pause()
+            self._sleep_minutes = 0
+            self._update_sleep_label()
+            self._update_player_screen()
+
+        self._sleep_event = Clock.schedule_once(stop, minutes * 60)
+        self._update_sleep_label()
+
+    def _update_sleep_label(self):
+        try:
+            ps = self.root_widget.get_screen('player')
+            if self._sleep_minutes > 0:
+                ps.sleep_label = f'Sleep: {self._sleep_minutes}min'
+            else:
+                ps.sleep_label = 'Sleep'
+        except Exception:
+            pass
+
+    # ---------- lyrics ----------
+    def _load_lyrics(self, path):
+        lrc = Path(path).with_suffix('.lrc')
+        if not lrc.exists():
+            return []
+        lines = []
+        try:
+            for line in lrc.read_text(encoding='utf-8', errors='ignore').splitlines():
+                if ']' in line and '[' in line:
+                    time_str, text = line.split(']', 1)
+                    time_str = time_str.strip('[')
+                    try:
+                        parts = time_str.split(':')
+                        sec = int(parts[0]) * 60 + float(parts[1])
+                        lines.append((sec, text.strip()))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return sorted(lines, key=lambda x: x[0])
+
+    def show_lyrics(self):
+        if not self.current_song:
+            return
+        lyrics = self._load_lyrics(self.current_song['path'])
+        content = MDBoxLayout(orientation='vertical', spacing=dp(6),
+                              size_hint_y=None, adaptive_height=True, padding=dp(8))
+        if not lyrics:
+            content.add_widget(MDLabel(
+                text='No lyrics found.\\nPlace a .lrc file next to the song.',
+                halign='center', theme_text_color='Secondary',
+                size_hint_y=None, height=dp(100),
+            ))
+        else:
+            pos = self.player.position
+            current_sec = pos
+            for sec, text in lyrics[:30]:
+                is_current = abs(sec - current_sec) < 2
+                content.add_widget(MDLabel(
+                    text=text,
+                    halign='center',
+                    bold=is_current,
+                    theme_text_color='Primary' if is_current else 'Secondary',
+                    size_hint_y=None,
+                    height=dp(28),
+                    font_size='15sp' if is_current else '13sp',
+                ))
+        from kivy.uix.scrollview import ScrollView
+        sv = ScrollView(size_hint_y=None, height=dp(300))
+        sv.add_widget(content)
+        self._dialog = MDDialog(
+            title=f"Lyrics — {self.current_song['title']}",
+            type='custom',
+            content_cls=sv,
+            buttons=[MDFlatButton(text='CLOSE', on_release=lambda x: self._dialog.dismiss())],
+        )
+        self._dialog.open()
+
+    # ---------- UI updates ----------
+    def _update_mini_player(self):
+        try:
+            screen = self.root_widget.get_screen('main')
+            mini = screen.ids.mini_player
+        except Exception:
+            return
+        if self.current_song:
+            mini.title = self.current_song['title']
+            mini.artist = self.current_song['artist']
+            mini.cover = self.current_song['cover'] or ''
+        mini.play_icon = 'pause' if self.player.playing else 'play'
+
+    def _update_player_screen(self):
+        try:
+            ps = self.root_widget.get_screen('player')
+        except Exception:
+            return
+        if self.current_song:
+            ps.title = self.current_song['title']
+            ps.artist = self.current_song['artist']
+            ps.cover = self.current_song['cover'] or ''
+            ps.is_favorite = self._is_favorite(self.current_song)
+        ps.play_icon = 'pause' if self.player.playing else 'play'
+        ps.eq_playing = self.player.playing
+        if self.repeat_mode == 0:
+            ps.repeat_icon = 'repeat'
+        elif self.repeat_mode == 1:
+            ps.repeat_icon = 'repeat'
+        else:
+            ps.repeat_icon = 'repeat-once'
+        self._update_sleep_label()
+
+    def _update_ui(self, dt):
+        try:
+            screen = self.root_widget.get_screen('main')
+            mini = screen.ids.mini_player
+        except Exception:
+            return
+        dur = self.player.duration
+        pos = self.player.position
+        progress = (pos / dur * 100) if dur > 0 else 0
+        mini.progress = progress
+        mini.play_icon = 'pause' if self.player.playing else 'play'
+
+        try:
+            ps = self.root_widget.get_screen('player')
+            seek = ps.ids.seek_slider
+            if not self.user_seeking:
+                seek.value = progress
+            ps.ids.current_time.text = self._fmt_time(pos)
+            ps.ids.total_time.text = self._fmt_time(dur)
+            ps.eq_playing = self.player.playing
+        except Exception:
+            pass
+
+    def _check_finished(self, dt):
+        if self.player.is_finished():
+            if self.repeat_mode == 2:
+                self.player.seek(0)
+                self.player.play()
+            else:
+                self.next_track()
+
+    @staticmethod
+    def _fmt_time(sec):
+        sec = int(max(0, sec))
+        return f"{sec // 60}:{sec % 60:02d}"
+
+    # ---------- player screen navigation ----------
+    def open_player(self):
+        if not self.current_song:
+            return
+        self._update_player_screen()
+        try:
+            self.root_widget.current = 'player'
+        except Exception:
+            pass
+
+    def close_player(self):
+        try:
+            self.root_widget.current = 'main'
+        except Exception:
+            pass
+
+
+if __name__ == '__main__':
+    NovaApp().run()
